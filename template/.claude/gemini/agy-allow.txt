@@ -1,0 +1,34 @@
+# Shell commands Gemini may run without approval in headless mode.
+#
+# install.sh merges these into the Antigravity CLI global settings
+# (~/.gemini/antigravity-cli/settings.json, permissions.allow) as command(<entry>).
+# agy matches by prefix ("git diff" also allows "git diff --stat") and checks
+# every segment of pipes and &&-chains. Any command NOT listed here is denied,
+# and a denied command aborts Gemini's turn; gemini-run then resumes it.
+#
+# Keep this list read-only. Do not add rm, mv, sed, awk, find, git checkout/reset,
+# package managers, or anything that can modify files or run arbitrary code.
+ls
+cat
+head
+tail
+wc
+grep
+rg
+tree
+pwd
+file
+stat
+du
+diff
+sort
+uniq
+cut
+which
+git status
+git diff
+git log
+git show
+git ls-files
+git grep
+git blame

@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+# gemini-run: delegate one implementation round to Gemini through the Antigravity CLI (agy),
+# recover automatically from aborted turns, time limits and transient errors, and capture
+# exactly what changed in the working tree.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: gemini-run --task <id> --spec <file> [--model flash|argon] [--effort low|medium|high]
+                  [--new] [--allow-all-commands]
+
+  --task ID             Task identifier (kebab-case). Rounds and the Gemini conversation are
+                        tracked per task; correction rounds resume the same conversation.
+  --spec FILE           Task spec (first round) or correction request (later rounds), Markdown.
+  --model FAMILY        flash (default, cheap) or argon (premium, expensive).
+  --effort LEVEL        low | medium | high (default: $GEMINI_DEFAULT_EFFORT).
+  --new                 Start a fresh Gemini conversation even if the task already has one.
+  --allow-all-commands  Pass --dangerously-skip-permissions to agy (Gemini may run ANY command,
+                        including outside the sandbox). Only with explicit user approval.
+
+Each round is stored in <runs-dir>/<task>/round-<N>/:
+  prompt.md       prompt of the first attempt
+  attempt-<K>/    prompt, raw result and stderr of every attempt
+  result.json     raw agy output of the last attempt
+  response.md     Gemini's final report
+  changes.patch   every change made in this round (revert with: git apply -R <patch>)
+  changes.stat    diffstat of the round
+
+Exit status: 0 = Gemini finished and reported; 1 = failed after all attempts; 2 = usage error.
+EOF
+}
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+GEMINI_DIR=$(dirname "$SCRIPT_DIR")
+# shellcheck source=/dev/null
+[[ -f "$GEMINI_DIR/config.env" ]] && source "$GEMINI_DIR/config.env"
+: "${GEMINI_FLASH_PREFIX:=${GEMINI_MODEL_PREFIX:-gemini-3.8-flash}}"
+: "${GEMINI_ARGON_PREFIX:=gemini-4-argon}"
+: "${GEMINI_ALLOW_ARGON:=1}"
+: "${GEMINI_DEFAULT_EFFORT:=medium}"
+: "${GEMINI_TIMEOUT:=30m}"
+: "${GEMINI_HARD_TIMEOUT:=40m}"
+: "${GEMINI_MAX_ATTEMPTS:=3}"
+: "${GEMINI_RUNS_DIR:=.gemini-runs}"
+
+die() { echo "gemini-run: $*" >&2; exit 2; }
+
+TASK="" SPEC="" FAMILY="flash" EFFORT="$GEMINI_DEFAULT_EFFORT" NEW=0 ALLOW_ALL=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --task) TASK=${2:?}; shift 2 ;;
+    --spec) SPEC=${2:?}; shift 2 ;;
+    --model) FAMILY=${2:?}; shift 2 ;;
+    --effort) EFFORT=${2:?}; shift 2 ;;
+    --new) NEW=1; shift ;;
+    --allow-all-commands|--allow-commands) ALLOW_ALL=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "gemini-run: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+[[ -n "$TASK" && -n "$SPEC" ]] || { usage >&2; exit 2; }
+[[ "$TASK" =~ ^[A-Za-z0-9._-]+$ ]] || die "--task must match [A-Za-z0-9._-]+"
+[[ "$EFFORT" =~ ^(low|medium|high)$ ]] || die "--effort must be low, medium or high"
+case "$FAMILY" in
+  flash) PREFIX=$GEMINI_FLASH_PREFIX ;;
+  argon)
+    [[ "$GEMINI_ALLOW_ARGON" == 1 ]] || die "Argon is disabled in this repository (GEMINI_ALLOW_ARGON=0)"
+    PREFIX=$GEMINI_ARGON_PREFIX ;;
+  *) die "--model must be flash or argon" ;;
+esac
+MODEL="$PREFIX-$EFFORT"
+[[ -f "$SPEC" ]] || die "spec file not found: $SPEC"
+SPEC=$(cd "$(dirname "$SPEC")" && pwd)/$(basename "$SPEC")
+command -v agy >/dev/null || die "agy (Antigravity CLI) not found in PATH"
+command -v jq >/dev/null || die "jq not found in PATH"
+
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git repository"
+cd "$ROOT"
+mkdir -p "$GEMINI_RUNS_DIR"
+
+# One round at a time per repository: concurrent rounds would mix their diffs.
+LOCK="$GEMINI_RUNS_DIR/.lock"
+if ! mkdir "$LOCK" 2>/dev/null; then
+  if kill -0 "$(cat "$LOCK/pid" 2>/dev/null || echo 0)" 2>/dev/null; then
+    die "another gemini-run is in progress (pid $(cat "$LOCK/pid")); wait for it to finish"
+  fi
+  rm -rf "$LOCK" && mkdir "$LOCK"
+fi
+echo $$ >"$LOCK/pid"
+trap 'rm -rf "$LOCK"' EXIT
+
+# Validate the model id against `agy models` (cached for a day) to fail fast on typos.
+MODELS_CACHE="$GEMINI_RUNS_DIR/.models-cache"
+if [[ ! -s "$MODELS_CACHE" || -n $(find "$MODELS_CACHE" -mmin +1440 2>/dev/null) ]]; then
+  timeout 60 agy models 2>/dev/null | awk -F'\t' 'NF >= 2 { print $1 }' >"$MODELS_CACHE.tmp" || true
+  if [[ -s "$MODELS_CACHE.tmp" ]]; then mv "$MODELS_CACHE.tmp" "$MODELS_CACHE"; else rm -f "$MODELS_CACHE.tmp"; fi
+fi
+if [[ -s "$MODELS_CACHE" ]] && ! grep -qxF "$MODEL" "$MODELS_CACHE"; then
+  die "model '$MODEL' is not available in agy. Available: $(paste -sd' ' "$MODELS_CACHE")"
+fi
+
+TASK_DIR="$GEMINI_RUNS_DIR/$TASK"
+mkdir -p "$TASK_DIR"
+ROUND=$(( $(find "$TASK_DIR" -maxdepth 1 -type d -name 'round-*' | wc -l) + 1 ))
+RD="$TASK_DIR/round-$ROUND"
+mkdir -p "$RD"
+
+# Snapshot the whole working tree (tracked + untracked, honoring ignore rules) as a git tree
+# object, using a throwaway index so the user's real index is never touched.
+snapshot() {
+  local idx
+  idx=$(mktemp)
+  cp "$(git rev-parse --git-path index)" "$idx" 2>/dev/null || rm -f "$idx"
+  GIT_INDEX_FILE="$idx" git add -A -- . ":(exclude)$GEMINI_RUNS_DIR" >/dev/null 2>&1
+  GIT_INDEX_FILE="$idx" git write-tree
+  rm -f "$idx"
+}
+
+# Content of a Markdown file without HTML comments and blank lines (empty if nothing remains).
+strip_comments() { [[ -f "$1" ]] && sed '/<!--/,/-->/d' "$1" | sed '/^[[:space:]]*$/d' || true; }
+
+allowed_commands() {
+  if [[ $ALLOW_ALL -eq 1 ]]; then
+    echo "All shell commands are allowed in this session. Still never run git commands that change"
+    echo "history or the working tree, and never install dependencies."
+    return
+  fi
+  echo "Only these commands (with any arguments, also combined with | or &&) are allowed:"
+  grep -vE '^[[:space:]]*(#|$)' "$GEMINI_DIR/agy-allow.txt" | sed 's/^/- `/; s/$/`/'
+  echo
+  echo "Any other command (python, pytest, npm, make, sed, find, echo > file, ...) is denied and"
+  echo "TERMINATES your turn immediately. For reading, searching and editing files, prefer your"
+  echo "built-in file tools. Do not try to run tests: the reviewer runs them."
+}
+
+CONV=""
+PREV_MODEL=$(cat "$TASK_DIR/model" 2>/dev/null || true)
+if [[ $NEW -eq 0 && -f "$TASK_DIR/conversation_id" ]]; then
+  if [[ -n "$PREV_MODEL" && "$PREV_MODEL" != "$MODEL" ]]; then
+    echo "gemini-run: model changed ($PREV_MODEL -> $MODEL); resuming the same conversation" >&2
+  fi
+  CONV=$(cat "$TASK_DIR/conversation_id")
+fi
+FIRST_ROUND_OF_CONV=$([[ -z "$CONV" ]] && echo 1 || echo 0)
+
+if [[ $FIRST_ROUND_OF_CONV -eq 1 ]]; then
+  {
+    cat "$GEMINI_DIR/IMPLEMENTER.md"
+    printf '\n## Allowed shell commands\n\n'
+    allowed_commands
+    PROJECT=$(strip_comments "$GEMINI_DIR/PROJECT.md")
+    [[ -n "$PROJECT" ]] && printf '\n## Project conventions\n\n%s\n' "$PROJECT"
+    LESSONS=$(strip_comments "$GEMINI_RUNS_DIR/LESSONS.md")
+    [[ -n "$LESSONS" ]] && printf '\n## Lessons from previous reviews in this repository\n\n%s\n' "$LESSONS"
+    printf '\n---\n\n# TASK SPECIFICATION\n\n'
+    cat "$SPEC"
+  } >"$RD/prompt.md"
+else
+  {
+    printf '# CORRECTION REQUEST (review round %d)\n\n' "$ROUND"
+    printf 'Your previous work on this task was reviewed and is NOT yet accepted. The implementer\n'
+    printf 'rules from the first message still apply. Change only what this request requires, then\n'
+    printf 'reply with the same report format.\n\n'
+    printf '## Allowed shell commands (reminder)\n\n'
+    allowed_commands
+    printf '\n---\n\n'
+    cat "$SPEC"
+  } >"$RD/prompt.md"
+fi
+
+RESUME_ABORTED=$(cat <<'EOF'
+# RESUME: your previous turn was terminated
+
+You ran a shell command that is not on the allowed list, so your turn was terminated before
+you finished. Every file you already edited is kept. Do NOT run that command again.
+
+Re-check the current state of the files you were working on, continue the task from where
+you stopped, and finish with the required report.
+EOF
+)
+RESUME_TIMEOUT=$(cat <<'EOF'
+# CONTINUE: your previous turn hit the time limit
+
+Your previous turn reached the time limit before you finished. Every file you already edited
+is kept. Re-check the current state of the files, finish the remaining work without redoing
+what is already done, and end with the required report.
+EOF
+)
+RESUME_ERROR=$(cat <<'EOF'
+# CONTINUE: your previous turn was interrupted
+
+Your previous turn was interrupted by a technical error. Every file you already edited is kept.
+Re-check the current state of the files, finish the task, and end with the required report.
+EOF
+)
+
+BASE=$(snapshot)
+echo "$BASE" >"$RD/base.tree"
+echo "$MODEL" >"$TASK_DIR/model"
+
+USAGE_LOG="$GEMINI_RUNS_DIR/usage.tsv"
+[[ -f "$USAGE_LOG" ]] || printf 'time\ttask\tround\tattempt\tmodel\toutcome\tseconds\tinput_tokens\toutput_tokens\tthinking_tokens\n' >"$USAGE_LOG"
+
+PROMPT_FILE="$RD/prompt.md"
+ATTEMPT=1 OUTCOME="" HISTORY=()
+while :; do
+  AD="$RD/attempt-$ATTEMPT"
+  mkdir -p "$AD"
+  cp "$PROMPT_FILE" "$AD/prompt.md"
+
+  ARGS=(--print "$(cat "$AD/prompt.md")" --model "$MODEL" --mode accept-edits
+        --output-format json --print-timeout "$GEMINI_TIMEOUT")
+  [[ -n "$CONV" ]] && ARGS+=(--conversation "$CONV")
+  [[ $ALLOW_ALL -eq 1 ]] && ARGS+=(--dangerously-skip-permissions)
+
+  echo "gemini-run: task=$TASK round=$ROUND attempt=$ATTEMPT model=$MODEL${CONV:+ conversation=$CONV}" >&2
+  set +e
+  timeout --kill-after=30s "$GEMINI_HARD_TIMEOUT" agy "${ARGS[@]}" </dev/null >"$AD/result.json" 2>"$AD/stderr.log"
+  RC=$?
+  set -e
+
+  STATUS="" RESPONSE="" DENIED="" DURATION=0 TOKENS=$'\t\t'
+  if jq -e . "$AD/result.json" >/dev/null 2>&1; then
+    STATUS=$(jq -r '.status // ""' "$AD/result.json")
+    RESPONSE=$(jq -r '.response // ""' "$AD/result.json")
+    DENIED=$(jq -r '[.denied_actions[]?.display_name] | unique | join(", ")' "$AD/result.json")
+    DURATION=$(jq -r '(.duration_seconds // 0) | floor' "$AD/result.json")
+    TOKENS=$(jq -r '[.usage.input_tokens, .usage.output_tokens, .usage.thinking_tokens] | map(. // "") | @tsv' "$AD/result.json")
+    NEW_CONV=$(jq -r '.conversation_id // empty' "$AD/result.json")
+    if [[ -n "$NEW_CONV" ]]; then CONV=$NEW_CONV; echo "$CONV" >"$TASK_DIR/conversation_id"; fi
+  fi
+
+  if [[ $RC -eq 124 || $RC -eq 137 ]] || grep -q 'print timeout' "$AD/stderr.log"; then
+    OUTCOME=timeout
+  elif [[ $RC -ne 0 || "$STATUS" != "SUCCESS" ]]; then
+    OUTCOME=error
+  elif [[ -z "${RESPONSE//[[:space:]]/}" ]]; then
+    [[ -n "$DENIED" ]] && OUTCOME=aborted || OUTCOME=error
+  else
+    OUTCOME=ok
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -Iseconds)" "$TASK" "$ROUND" "$ATTEMPT" \
+    "$MODEL" "$OUTCOME" "$DURATION" "$TOKENS" >>"$USAGE_LOG"
+  HISTORY+=("attempt $ATTEMPT: $OUTCOME (agy exit $RC, ${DURATION}s${DENIED:+, denied: $DENIED})")
+
+  [[ "$OUTCOME" == ok || $ATTEMPT -ge $GEMINI_MAX_ATTEMPTS ]] && break
+
+  # Prepare the next attempt. Without a conversation id nothing was recorded: resend the prompt.
+  if [[ -n "$CONV" ]]; then
+    case "$OUTCOME" in
+      aborted) printf '%s\n' "$RESUME_ABORTED" >"$AD/next-prompt.md" ;;
+      timeout) printf '%s\n' "$RESUME_TIMEOUT" >"$AD/next-prompt.md" ;;
+      *)       printf '%s\n' "$RESUME_ERROR" >"$AD/next-prompt.md" ;;
+    esac
+    PROMPT_FILE="$AD/next-prompt.md"
+  fi
+  [[ "$OUTCOME" == error ]] && sleep $(( 15 * ATTEMPT ))
+  ATTEMPT=$(( ATTEMPT + 1 ))
+done
+
+cp "$AD/result.json" "$RD/result.json"
+cp "$AD/stderr.log" "$RD/stderr.log"
+printf '%s\n' "$RESPONSE" >"$RD/response.md"
+
+AFTER=$(snapshot)
+echo "$AFTER" >"$RD/after.tree"
+git diff --binary "$BASE" "$AFTER" >"$RD/changes.patch"
+git diff --stat "$BASE" "$AFTER" >"$RD/changes.stat"
+
+echo "== gemini-run summary =="
+echo "task:          $TASK (round $ROUND)"
+echo "model:         $MODEL"
+echo "result:        $([[ "$OUTCOME" == ok ]] && echo "FINISHED" || echo "FAILED ($OUTCOME after $ATTEMPT attempts)")"
+printf '  %s\n' "${HISTORY[@]}"
+echo "conversation:  ${CONV:-none}"
+echo "artifacts:     $RD/"
+echo
+echo "-- files changed in this round --"
+CHANGED=$(git diff --name-status "$BASE" "$AFTER")
+echo "${CHANGED:-(none)}"
+echo
+if [[ "$OUTCOME" != ok ]]; then
+  echo "-- agy stderr, last attempt (last 20 lines) --"
+  grep -v 'cache.go' "$AD/stderr.log" | tail -n 20 || true
+  echo
+fi
+echo "-- Gemini report ($RD/response.md) --"
+printf '%s\n' "${RESPONSE:-(empty)}"
+
+[[ "$OUTCOME" == ok ]]

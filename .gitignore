@@ -1,0 +1,11 @@
+# Local Claude Code state of this repository itself (not part of the skeleton).
+/CLAUDE.local.md
+/.claude/
+/.gemini-runs/
+
+# OS / editor noise
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
