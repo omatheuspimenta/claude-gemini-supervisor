@@ -8,6 +8,8 @@ Baseline: <test command and result before any change, e.g. "pytest: 142 passed, 
 | 1 | `<task-id>` | <short goal> | flash / medium | <one line> | 0 | planned |
 
 Status values: planned, in-progress, rejected, accepted, blocked.
+Model / effort: the model actually used; add "(quota fallback from <family>)" when
+gemini-run switched models because of quota.
 
 ## Notes
 - <decisions, open questions for the user, follow-ups>

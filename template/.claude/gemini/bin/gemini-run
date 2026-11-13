@@ -6,14 +6,17 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: gemini-run --task <id> --spec <file> [--model flash|argon] [--effort low|medium|high]
-                  [--new] [--allow-all-commands]
+Usage: gemini-run --task <id> --spec <file> [--model flash|hydrogen|argon|sonnet|opus]
+                  [--effort low|medium|high|xhigh] [--new] [--allow-all-commands]
 
   --task ID             Task identifier (kebab-case). Rounds and the Gemini conversation are
                         tracked per task; correction rounds resume the same conversation.
   --spec FILE           Task spec (first round) or correction request (later rounds), Markdown.
-  --model FAMILY        flash (default, cheap) or argon (premium, expensive).
-  --effort LEVEL        low | medium | high (default: $GEMINI_DEFAULT_EFFORT).
+  --model FAMILY        flash (default, cheap), hydrogen (stronger), argon (last-resort Gemini),
+                        sonnet or opus (Claude through agy; only when every Gemini quota is
+                        exhausted).
+  --effort LEVEL        low | medium | high | xhigh (default: $GEMINI_DEFAULT_EFFORT). xhigh exists
+                        only for hydrogen; it becomes high when falling back to another family.
   --new                 Start a fresh Gemini conversation even if the task already has one.
   --allow-all-commands  Pass --dangerously-skip-permissions to agy (Gemini may run ANY command,
                         including outside the sandbox). Only with explicit user approval.
@@ -26,7 +29,12 @@ Each round is stored in <runs-dir>/<task>/round-<N>/:
   changes.patch   every change made in this round (revert with: git apply -R <patch>)
   changes.stat    diffstat of the round
 
-Exit status: 0 = Gemini finished and reported; 1 = failed after all attempts; 2 = usage error.
+When a model runs out of quota, the family is marked as exhausted until the reset time agy
+reports (or GEMINI_QUOTA_COOLDOWN_MIN minutes if it reports none) and the round continues with the next family of GEMINI_FALLBACK_CHAIN
+(flash -> hydrogen -> argon -> sonnet -> opus), resuming the same conversation.
+
+Exit status: 0 = finished and reported; 1 = failed after all attempts; 2 = usage error;
+             3 = every model of the fallback chain is out of quota.
 EOF
 }
 
@@ -35,8 +43,14 @@ GEMINI_DIR=$(dirname "$SCRIPT_DIR")
 # shellcheck source=/dev/null
 [[ -f "$GEMINI_DIR/config.env" ]] && source "$GEMINI_DIR/config.env"
 : "${GEMINI_FLASH_PREFIX:=${GEMINI_MODEL_PREFIX:-gemini-3.8-flash}}"
+: "${GEMINI_HYDROGEN_PREFIX:=gemini-4-hydrogen}"
 : "${GEMINI_ARGON_PREFIX:=gemini-4-argon}"
+: "${GEMINI_SONNET_PREFIX:=claude-sonnet-5-5}"
+: "${GEMINI_OPUS_PREFIX:=claude-opus-5-5}"
 : "${GEMINI_ALLOW_ARGON:=1}"
+: "${GEMINI_FALLBACK_CHAIN:=flash hydrogen argon sonnet opus}"
+: "${GEMINI_QUOTA_FALLBACK:=1}"
+: "${GEMINI_QUOTA_COOLDOWN_MIN:=60}"
 : "${GEMINI_DEFAULT_EFFORT:=medium}"
 : "${GEMINI_TIMEOUT:=30m}"
 : "${GEMINI_HARD_TIMEOUT:=40m}"
@@ -61,15 +75,26 @@ done
 
 [[ -n "$TASK" && -n "$SPEC" ]] || { usage >&2; exit 2; }
 [[ "$TASK" =~ ^[A-Za-z0-9._-]+$ ]] || die "--task must match [A-Za-z0-9._-]+"
-[[ "$EFFORT" =~ ^(low|medium|high)$ ]] || die "--effort must be low, medium or high"
+[[ "$EFFORT" =~ ^(low|medium|high|xhigh)$ ]] || die "--effort must be low, medium, high or xhigh"
 case "$FAMILY" in
-  flash) PREFIX=$GEMINI_FLASH_PREFIX ;;
-  argon)
-    [[ "$GEMINI_ALLOW_ARGON" == 1 ]] || die "Argon is disabled in this repository (GEMINI_ALLOW_ARGON=0)"
-    PREFIX=$GEMINI_ARGON_PREFIX ;;
-  *) die "--model must be flash or argon" ;;
+  flash|hydrogen|argon|sonnet|opus) ;;
+  *) die "--model must be flash, hydrogen, argon, sonnet or opus" ;;
 esac
-MODEL="$PREFIX-$EFFORT"
+[[ "$FAMILY" != argon || "$GEMINI_ALLOW_ARGON" == 1 ]] \
+  || die "Argon is disabled in this repository (GEMINI_ALLOW_ARGON=0)"
+
+family_prefix() {
+  case "$1" in
+    flash) echo "$GEMINI_FLASH_PREFIX" ;;
+    hydrogen) echo "$GEMINI_HYDROGEN_PREFIX" ;;
+    argon) echo "$GEMINI_ARGON_PREFIX" ;;
+    sonnet) echo "$GEMINI_SONNET_PREFIX" ;;
+    opus) echo "$GEMINI_OPUS_PREFIX" ;;
+  esac
+}
+is_claude() { [[ "$1" == sonnet || "$1" == opus ]]; }
+# Effort for a family: only hydrogen has xhigh.
+family_effort() { [[ "$2" == xhigh && "$1" != hydrogen ]] && echo high || echo "$2"; }
 [[ -f "$SPEC" ]] || die "spec file not found: $SPEC"
 SPEC=$(cd "$(dirname "$SPEC")" && pwd)/$(basename "$SPEC")
 command -v agy >/dev/null || die "agy (Antigravity CLI) not found in PATH"
@@ -90,15 +115,92 @@ fi
 echo $$ >"$LOCK/pid"
 trap 'rm -rf "$LOCK"' EXIT
 
-# Validate the model id against `agy models` (cached for a day) to fail fast on typos.
+# Model ids reported by `agy models` (cached for a day), used to fail fast on typos.
 MODELS_CACHE="$GEMINI_RUNS_DIR/.models-cache"
 if [[ ! -s "$MODELS_CACHE" || -n $(find "$MODELS_CACHE" -mmin +1440 2>/dev/null) ]]; then
   timeout 60 agy models 2>/dev/null | awk -F'\t' 'NF >= 2 { print $1 }' >"$MODELS_CACHE.tmp" || true
   if [[ -s "$MODELS_CACHE.tmp" ]]; then mv "$MODELS_CACHE.tmp" "$MODELS_CACHE"; else rm -f "$MODELS_CACHE.tmp"; fi
 fi
-if [[ -s "$MODELS_CACHE" ]] && ! grep -qxF "$MODEL" "$MODELS_CACHE"; then
-  die "model '$MODEL' is not available in agy. Available: $(paste -sd' ' "$MODELS_CACHE")"
+model_available() { [[ ! -s "$MODELS_CACHE" ]] || grep -qxF "$1" "$MODELS_CACHE"; }
+
+# Quota bookkeeping: <runs-dir>/.quota/<family> holds the epoch when the quota resets.
+QUOTA_DIR="$GEMINI_RUNS_DIR/.quota"
+is_exhausted() {
+  local f="$QUOTA_DIR/$1" until
+  [[ -f "$f" ]] || return 1
+  until=$(head -n1 "$f" 2>/dev/null || echo 0)
+  [[ "$until" =~ ^[0-9]+$ ]] || until=0
+  if (( $(date +%s) < until )); then return 0; fi
+  rm -f "$f"; return 1
+}
+# Seconds until the quota resets, from agy's "Resets in 152h2m0s"; cooldown if absent.
+reset_seconds() {
+  local d secs=0 n
+  d=$(grep -ohiE 'resets in [0-9hms]+' "$1/stderr.log" "$1/result.json" 2>/dev/null | head -n1 | awk '{print $3}')
+  while [[ "$d" =~ ^([0-9]+)([hms])(.*)$ ]]; do
+    n=${BASH_REMATCH[1]}
+    case "${BASH_REMATCH[2]}" in h) secs=$(( secs + n * 3600 )) ;; m) secs=$(( secs + n * 60 )) ;; s) secs=$(( secs + n )) ;; esac
+    d=${BASH_REMATCH[3]}
+  done
+  (( secs > 0 )) && echo "$secs" || echo $(( GEMINI_QUOTA_COOLDOWN_MIN * 60 ))
+}
+# mark_exhausted FAMILY ATTEMPT_DIR
+mark_exhausted() {
+  local until=$(( $(date +%s) + $(reset_seconds "$2") ))
+  mkdir -p "$QUOTA_DIR"
+  printf '%s\n%s\n' "$until" "$(date -d "@$until" '+%Y-%m-%d %H:%M')" >"$QUOTA_DIR/$1"
+}
+# Families of the chain that may be used in this repository.
+chain() {
+  local f
+  for f in $GEMINI_FALLBACK_CHAIN; do
+    [[ "$f" == argon && "$GEMINI_ALLOW_ARGON" != 1 ]] && continue
+    echo "$f"
+  done
+}
+# Next family after $1 in the chain that still has quota and an available model id.
+next_family() {
+  local f seen=0
+  for f in $(chain); do
+    if [[ $seen -eq 1 ]] && ! is_exhausted "$f" \
+       && model_available "$(family_prefix "$f")-$(family_effort "$f" "$EFFORT")"; then
+      echo "$f"; return 0
+    fi
+    [[ "$f" == "$1" ]] && seen=1
+  done
+  return 1
+}
+gemini_with_quota() {
+  local f
+  for f in $(chain); do is_claude "$f" || is_exhausted "$f" || { echo "$f"; return 0; }; done
+  return 1
+}
+quota_status() {
+  local f out=""
+  for f in $(chain); do
+    is_exhausted "$f" && out+="$f(exhausted until $(sed -n 2p "$QUOTA_DIR/$f")) " || out+="$f(ok) "
+  done
+  echo "${out% }"
+}
+quota_exit() {
+  echo "gemini-run: $*" >&2
+  echo "gemini-run: quota status: $(quota_status)" >&2
+  exit 3
+}
+
+REQUESTED_FAMILY=$FAMILY
+if is_exhausted "$FAMILY"; then
+  [[ "$GEMINI_QUOTA_FALLBACK" == 1 ]] \
+    || quota_exit "'$FAMILY' is out of quota until $(sed -n 2p "$QUOTA_DIR/$FAMILY")"
+  FAMILY=$(next_family "$FAMILY") || quota_exit "'$REQUESTED_FAMILY' and every later model of the chain are out of quota"
+  echo "gemini-run: '$REQUESTED_FAMILY' is out of quota; using '$FAMILY'" >&2
 fi
+if is_claude "$FAMILY" && G=$(gemini_with_quota); then
+  die "'$FAMILY' (Claude through agy) is only allowed when every Gemini model is out of quota; '$G' still has quota. Quota status: $(quota_status)"
+fi
+EFFORT=$(family_effort "$FAMILY" "$EFFORT")
+MODEL="$(family_prefix "$FAMILY")-$EFFORT"
+model_available "$MODEL" || die "model '$MODEL' is not available in agy. Available: $(paste -sd' ' "$MODELS_CACHE")"
 
 TASK_DIR="$GEMINI_RUNS_DIR/$TASK"
 mkdir -p "$TASK_DIR"
@@ -197,15 +299,21 @@ EOF
 
 BASE=$(snapshot)
 echo "$BASE" >"$RD/base.tree"
-echo "$MODEL" >"$TASK_DIR/model"
 
 USAGE_LOG="$GEMINI_RUNS_DIR/usage.tsv"
 [[ -f "$USAGE_LOG" ]] || printf 'time\ttask\tround\tattempt\tmodel\toutcome\tseconds\tinput_tokens\toutput_tokens\tthinking_tokens\n' >"$USAGE_LOG"
 
+# A failed turn is a quota problem when agy reports exhausted quota or rate limits.
+QUOTA_RE='RESOURCE_EXHAUSTED|quota|rate[ _-]?limit|\b429\b|usage limit|limit reached|exhausted'
+quota_error() {
+  grep -qiE "$QUOTA_RE" "$1/stderr.log" 2>/dev/null && return 0
+  jq -r 'del(.response) | tostring' "$1/result.json" 2>/dev/null | grep -qiE "$QUOTA_RE"
+}
+
 PROMPT_FILE="$RD/prompt.md"
-ATTEMPT=1 OUTCOME="" HISTORY=()
+ATTEMPT=1 RUN=1 OUTCOME="" HISTORY=()
 while :; do
-  AD="$RD/attempt-$ATTEMPT"
+  AD="$RD/attempt-$RUN"
   mkdir -p "$AD"
   cp "$PROMPT_FILE" "$AD/prompt.md"
 
@@ -214,6 +322,7 @@ while :; do
   [[ -n "$CONV" ]] && ARGS+=(--conversation "$CONV")
   [[ $ALLOW_ALL -eq 1 ]] && ARGS+=(--dangerously-skip-permissions)
 
+  echo "$MODEL" >"$TASK_DIR/model"
   echo "gemini-run: task=$TASK round=$ROUND attempt=$ATTEMPT model=$MODEL${CONV:+ conversation=$CONV}" >&2
   set +e
   timeout --kill-after=30s "$GEMINI_HARD_TIMEOUT" agy "${ARGS[@]}" </dev/null >"$AD/result.json" 2>"$AD/stderr.log"
@@ -234,7 +343,7 @@ while :; do
   if [[ $RC -eq 124 || $RC -eq 137 ]] || grep -q 'print timeout' "$AD/stderr.log"; then
     OUTCOME=timeout
   elif [[ $RC -ne 0 || "$STATUS" != "SUCCESS" ]]; then
-    OUTCOME=error
+    quota_error "$AD" && OUTCOME=quota || OUTCOME=error
   elif [[ -z "${RESPONSE//[[:space:]]/}" ]]; then
     [[ -n "$DENIED" ]] && OUTCOME=aborted || OUTCOME=error
   else
@@ -242,7 +351,21 @@ while :; do
   fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -Iseconds)" "$TASK" "$ROUND" "$ATTEMPT" \
     "$MODEL" "$OUTCOME" "$DURATION" "$TOKENS" >>"$USAGE_LOG"
-  HISTORY+=("attempt $ATTEMPT: $OUTCOME (agy exit $RC, ${DURATION}s${DENIED:+, denied: $DENIED})")
+  HISTORY+=("attempt $ATTEMPT: $MODEL $OUTCOME (agy exit $RC, ${DURATION}s${DENIED:+, denied: $DENIED})")
+
+  if [[ "$OUTCOME" == quota ]]; then
+    mark_exhausted "$FAMILY" "$AD"
+    [[ "$GEMINI_QUOTA_FALLBACK" == 1 ]] && NEXT=$(next_family "$FAMILY") || break
+    echo "gemini-run: '$FAMILY' is out of quota; continuing with '$NEXT'" >&2
+    FAMILY=$NEXT EFFORT=$(family_effort "$NEXT" "$EFFORT")
+    MODEL="$(family_prefix "$FAMILY")-$EFFORT"
+    # A quota failure does not count as an attempt.
+    if [[ -n "$CONV" ]]; then
+      printf '%s\n' "$RESUME_ERROR" >"$AD/next-prompt.md"; PROMPT_FILE="$AD/next-prompt.md"
+    fi
+    RUN=$(( RUN + 1 ))
+    continue
+  fi
 
   [[ "$OUTCOME" == ok || $ATTEMPT -ge $GEMINI_MAX_ATTEMPTS ]] && break
 
@@ -256,7 +379,7 @@ while :; do
     PROMPT_FILE="$AD/next-prompt.md"
   fi
   [[ "$OUTCOME" == error ]] && sleep $(( 15 * ATTEMPT ))
-  ATTEMPT=$(( ATTEMPT + 1 ))
+  ATTEMPT=$(( ATTEMPT + 1 )) RUN=$(( RUN + 1 ))
 done
 
 cp "$AD/result.json" "$RD/result.json"
@@ -270,8 +393,13 @@ git diff --stat "$BASE" "$AFTER" >"$RD/changes.stat"
 
 echo "== gemini-run summary =="
 echo "task:          $TASK (round $ROUND)"
-echo "model:         $MODEL"
-echo "result:        $([[ "$OUTCOME" == ok ]] && echo "FINISHED" || echo "FAILED ($OUTCOME after $ATTEMPT attempts)")"
+echo "model:         $MODEL$([[ "$FAMILY" != "$REQUESTED_FAMILY" ]] && echo " (requested: $REQUESTED_FAMILY; quota fallback)")"
+echo "result:        $(case "$OUTCOME" in
+  ok) echo FINISHED ;;
+  quota) echo "OUT OF QUOTA (no model of the fallback chain left)" ;;
+  *) echo "FAILED ($OUTCOME after $ATTEMPT attempts)" ;;
+esac)"
+echo "quota:         $(quota_status)"
 printf '  %s\n' "${HISTORY[@]}"
 echo "conversation:  ${CONV:-none}"
 echo "artifacts:     $RD/"
@@ -285,7 +413,7 @@ if [[ "$OUTCOME" != ok ]]; then
   grep -v 'cache.go' "$AD/stderr.log" | tail -n 20 || true
   echo
 fi
-echo "-- Gemini report ($RD/response.md) --"
+echo "-- Implementer report ($RD/response.md) --"
 printf '%s\n' "${RESPONSE:-(empty)}"
 
-[[ "$OUTCOME" == ok ]]
+case "$OUTCOME" in ok) exit 0 ;; quota) exit 3 ;; *) exit 1 ;; esac
