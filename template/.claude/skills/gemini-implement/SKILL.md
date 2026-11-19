@@ -1,6 +1,6 @@
 ---
 name: gemini-implement
-description: Supervise code implementation by delegating it to implementer agents through the Antigravity CLI (Gemini 3.8 Flash by default, then Gemini 4 Hydrogen, Gemini 4 Argon as last resort, and Claude Sonnet/Opus 5.5 only when every Gemini quota is exhausted), while Claude plans, specifies, evaluates, verifies and drives corrections until the result is correct. Use for ANY request that requires writing or changing code in this repository (features, bug fixes, refactors, tests, config changes).
+description: Supervise code implementation by delegating it to implementer agents through the Antigravity CLI (Gemini 3.8 Flash by default, then Gemini 4 Hydrogen, then Gemini 4 Neon, Gemini 4 Argon as last resort, and Claude Sonnet/Opus 5.5 only when every Gemini quota is exhausted), while Claude plans, specifies, evaluates, verifies and drives corrections until the result is correct. Use for ANY request that requires writing or changing code in this repository (features, bug fixes, refactors, tests, config changes).
 ---
 
 # Supervised Gemini implementation workflow
@@ -29,7 +29,7 @@ the repository root.
 3. Split the work into ordered tasks, each coherent and reviewable on its own, with a
    kebab-case id (e.g. `add-csv-export`).
 4. For each task, assess its difficulty and choose the model and effort using the
-   routing table in ORCHESTRATION.md (Flash -> Hydrogen -> Argon; Sonnet/Opus only when
+   routing table in ORCHESTRATION.md (Flash -> Hydrogen -> Neon -> Argon; Sonnet/Opus only when
    every Gemini quota is exhausted). Justify every choice above Flash.
 5. Write the plan to `.gemini-runs/BOARD.md` (template:
    `.claude/gemini/templates/board.md`). For anything beyond a single small task, show
@@ -53,7 +53,7 @@ Remove sections that do not apply; never leave `<placeholders>` in a spec.
 ## Step 3: Delegate
 
 ```bash
-.claude/gemini/bin/gemini-run --task <task-id> --spec .gemini-runs/<task-id>/spec.md --model <flash|hydrogen|argon|sonnet|opus> --effort <low|medium|high|xhigh>
+.claude/gemini/bin/gemini-run --task <task-id> --spec .gemini-runs/<task-id>/spec.md --model <flash|hydrogen|neon|argon|sonnet|opus> --effort <low|medium|high|xhigh>
 ```
 
 - **Always run it with `run_in_background: true`** and wait for the completion
@@ -68,7 +68,7 @@ Remove sections that do not apply; never leave `<placeholders>` in a spec.
   wrong model id), and run again. Exit status 2 is a usage error (also returned when
   `sonnet`/`opus` is requested while a Gemini model still has quota).
 - Quota: when a model runs out of quota, `gemini-run` switches by itself to the next
-  model of the chain flash -> hydrogen -> argon -> sonnet -> opus (see "Quota exhaustion"
+  model of the chain flash -> hydrogen -> neon -> argon -> sonnet -> opus (see "Quota exhaustion"
   in ORCHESTRATION.md). Check the `model:` and `quota:` lines of the summary and record
   the model actually used. Exit status 3 means every model is out of quota: stop and
   tell the user.
@@ -133,7 +133,7 @@ When all tasks are accepted, summarize:
 - Verification you ran and the results, compared with the baseline.
 - Model, effort and number of rounds per task, and the main issues corrected.
 - Approximate token usage from `.gemini-runs/usage.tsv`, per model (Flash, Hydrogen,
-  Argon, Sonnet, Opus), and any quota fallbacks that happened.
+  Neon, Argon, Sonnet, Opus), and any quota fallbacks that happened.
 - Assumptions, remaining risks and follow-ups.
 
 Do not commit unless the user asks. When committing, never include the local

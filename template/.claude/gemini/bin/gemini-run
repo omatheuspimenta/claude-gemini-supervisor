@@ -6,17 +6,18 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: gemini-run --task <id> --spec <file> [--model flash|hydrogen|argon|sonnet|opus]
+Usage: gemini-run --task <id> --spec <file> [--model flash|hydrogen|neon|argon|sonnet|opus]
                   [--effort low|medium|high|xhigh] [--new] [--allow-all-commands]
 
   --task ID             Task identifier (kebab-case). Rounds and the Gemini conversation are
                         tracked per task; correction rounds resume the same conversation.
   --spec FILE           Task spec (first round) or correction request (later rounds), Markdown.
-  --model FAMILY        flash (default, cheap), hydrogen (stronger), argon (last-resort Gemini),
+  --model FAMILY        flash (default, cheap), hydrogen (stronger), neon (after hydrogen),
+                        argon (last-resort Gemini),
                         sonnet or opus (Claude through agy; only when every Gemini quota is
                         exhausted).
   --effort LEVEL        low | medium | high | xhigh (default: $GEMINI_DEFAULT_EFFORT). xhigh exists
-                        only for hydrogen; it becomes high when falling back to another family.
+                        only for hydrogen and neon; it becomes high when falling back to another family.
   --new                 Start a fresh Gemini conversation even if the task already has one.
   --allow-all-commands  Pass --dangerously-skip-permissions to agy (Gemini may run ANY command,
                         including outside the sandbox). Only with explicit user approval.
@@ -31,7 +32,7 @@ Each round is stored in <runs-dir>/<task>/round-<N>/:
 
 When a model runs out of quota, the family is marked as exhausted until the reset time agy
 reports (or GEMINI_QUOTA_COOLDOWN_MIN minutes if it reports none) and the round continues with the next family of GEMINI_FALLBACK_CHAIN
-(flash -> hydrogen -> argon -> sonnet -> opus), resuming the same conversation.
+(flash -> hydrogen -> neon -> argon -> sonnet -> opus), resuming the same conversation.
 
 Exit status: 0 = finished and reported; 1 = failed after all attempts; 2 = usage error;
              3 = every model of the fallback chain is out of quota.
@@ -44,11 +45,12 @@ GEMINI_DIR=$(dirname "$SCRIPT_DIR")
 [[ -f "$GEMINI_DIR/config.env" ]] && source "$GEMINI_DIR/config.env"
 : "${GEMINI_FLASH_PREFIX:=${GEMINI_MODEL_PREFIX:-gemini-3.8-flash}}"
 : "${GEMINI_HYDROGEN_PREFIX:=gemini-4-hydrogen}"
+: "${GEMINI_NEON_PREFIX:=gemini-4-neon}"
 : "${GEMINI_ARGON_PREFIX:=gemini-4-argon}"
 : "${GEMINI_SONNET_PREFIX:=claude-sonnet-5-5}"
 : "${GEMINI_OPUS_PREFIX:=claude-opus-5-5}"
 : "${GEMINI_ALLOW_ARGON:=1}"
-: "${GEMINI_FALLBACK_CHAIN:=flash hydrogen argon sonnet opus}"
+: "${GEMINI_FALLBACK_CHAIN:=flash hydrogen neon argon sonnet opus}"
 : "${GEMINI_QUOTA_FALLBACK:=1}"
 : "${GEMINI_QUOTA_COOLDOWN_MIN:=60}"
 : "${GEMINI_DEFAULT_EFFORT:=medium}"
@@ -77,8 +79,8 @@ done
 [[ "$TASK" =~ ^[A-Za-z0-9._-]+$ ]] || die "--task must match [A-Za-z0-9._-]+"
 [[ "$EFFORT" =~ ^(low|medium|high|xhigh)$ ]] || die "--effort must be low, medium, high or xhigh"
 case "$FAMILY" in
-  flash|hydrogen|argon|sonnet|opus) ;;
-  *) die "--model must be flash, hydrogen, argon, sonnet or opus" ;;
+  flash|hydrogen|neon|argon|sonnet|opus) ;;
+  *) die "--model must be flash, hydrogen, neon, argon, sonnet or opus" ;;
 esac
 [[ "$FAMILY" != argon || "$GEMINI_ALLOW_ARGON" == 1 ]] \
   || die "Argon is disabled in this repository (GEMINI_ALLOW_ARGON=0)"
@@ -87,14 +89,15 @@ family_prefix() {
   case "$1" in
     flash) echo "$GEMINI_FLASH_PREFIX" ;;
     hydrogen) echo "$GEMINI_HYDROGEN_PREFIX" ;;
+    neon) echo "$GEMINI_NEON_PREFIX" ;;
     argon) echo "$GEMINI_ARGON_PREFIX" ;;
     sonnet) echo "$GEMINI_SONNET_PREFIX" ;;
     opus) echo "$GEMINI_OPUS_PREFIX" ;;
   esac
 }
 is_claude() { [[ "$1" == sonnet || "$1" == opus ]]; }
-# Effort for a family: only hydrogen has xhigh.
-family_effort() { [[ "$2" == xhigh && "$1" != hydrogen ]] && echo high || echo "$2"; }
+# Effort for a family: only hydrogen and neon have xhigh.
+family_effort() { [[ "$2" == xhigh && "$1" != hydrogen && "$1" != neon ]] && echo high || echo "$2"; }
 [[ -f "$SPEC" ]] || die "spec file not found: $SPEC"
 SPEC=$(cd "$(dirname "$SPEC")" && pwd)/$(basename "$SPEC")
 command -v agy >/dev/null || die "agy (Antigravity CLI) not found in PATH"
