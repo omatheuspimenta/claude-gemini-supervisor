@@ -5,7 +5,7 @@ Baseline: <test command and result before any change, e.g. "pytest: 142 passed, 
 
 | # | Task id | Goal | Model / effort | Why this model | Rounds | Status |
 |---|---------|------|----------------|----------------|--------|--------|
-| 1 | `<task-id>` | <short goal> | flash / medium | <one line> | 0 | planned |
+| 1 | `<task-id>` | <short goal> | hydrogen / medium | <one line> | 0 | planned |
 
 Status values: planned, in-progress, rejected, accepted, blocked.
 Model / effort: the model actually used; add "(quota fallback from <family>)" when

@@ -6,14 +6,13 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: gemini-run --task <id> --spec <file> [--model flash|hydrogen|neon|argon|sonnet|opus]
+Usage: gemini-run --task <id> --spec <file> [--model hydrogen|neon|carbon|sonnet|opus]
                   [--effort low|medium|high|xhigh] [--new] [--allow-all-commands]
 
   --task ID             Task identifier (kebab-case). Rounds and the Gemini conversation are
                         tracked per task; correction rounds resume the same conversation.
   --spec FILE           Task spec (first round) or correction request (later rounds), Markdown.
-  --model FAMILY        flash (default, cheap), hydrogen (stronger), neon (after hydrogen),
-                        argon (last-resort Gemini),
+  --model FAMILY        hydrogen (default), neon (after hydrogen), carbon (last-resort Gemini),
                         sonnet or opus (Claude through agy; only when every Gemini quota is
                         exhausted).
   --effort LEVEL        low | medium | high | xhigh (default: $GEMINI_DEFAULT_EFFORT). xhigh exists
@@ -32,7 +31,7 @@ Each round is stored in <runs-dir>/<task>/round-<N>/:
 
 When a model runs out of quota, the family is marked as exhausted until the reset time agy
 reports (or GEMINI_QUOTA_COOLDOWN_MIN minutes if it reports none) and the round continues with the next family of GEMINI_FALLBACK_CHAIN
-(flash -> hydrogen -> neon -> argon -> sonnet -> opus), resuming the same conversation.
+(hydrogen -> neon -> carbon -> sonnet -> opus), resuming the same conversation.
 
 Exit status: 0 = finished and reported; 1 = failed after all attempts; 2 = usage error;
              3 = every model of the fallback chain is out of quota.
@@ -43,14 +42,13 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 GEMINI_DIR=$(dirname "$SCRIPT_DIR")
 # shellcheck source=/dev/null
 [[ -f "$GEMINI_DIR/config.env" ]] && source "$GEMINI_DIR/config.env"
-: "${GEMINI_FLASH_PREFIX:=${GEMINI_MODEL_PREFIX:-gemini-3.8-flash}}"
 : "${GEMINI_HYDROGEN_PREFIX:=gemini-4-hydrogen}"
 : "${GEMINI_NEON_PREFIX:=gemini-4-neon}"
-: "${GEMINI_ARGON_PREFIX:=gemini-4-argon}"
+: "${GEMINI_CARBON_PREFIX:=gemini-4-carbon}"
 : "${GEMINI_SONNET_PREFIX:=claude-sonnet-5-5}"
 : "${GEMINI_OPUS_PREFIX:=claude-opus-5-5}"
-: "${GEMINI_ALLOW_ARGON:=1}"
-: "${GEMINI_FALLBACK_CHAIN:=flash hydrogen neon argon sonnet opus}"
+: "${GEMINI_ALLOW_CARBON:=1}"
+: "${GEMINI_FALLBACK_CHAIN:=hydrogen neon carbon sonnet opus}"
 : "${GEMINI_QUOTA_FALLBACK:=1}"
 : "${GEMINI_QUOTA_COOLDOWN_MIN:=60}"
 : "${GEMINI_DEFAULT_EFFORT:=medium}"
@@ -61,7 +59,7 @@ GEMINI_DIR=$(dirname "$SCRIPT_DIR")
 
 die() { echo "gemini-run: $*" >&2; exit 2; }
 
-TASK="" SPEC="" FAMILY="flash" EFFORT="$GEMINI_DEFAULT_EFFORT" NEW=0 ALLOW_ALL=0
+TASK="" SPEC="" FAMILY="hydrogen" EFFORT="$GEMINI_DEFAULT_EFFORT" NEW=0 ALLOW_ALL=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --task) TASK=${2:?}; shift 2 ;;
@@ -79,18 +77,18 @@ done
 [[ "$TASK" =~ ^[A-Za-z0-9._-]+$ ]] || die "--task must match [A-Za-z0-9._-]+"
 [[ "$EFFORT" =~ ^(low|medium|high|xhigh)$ ]] || die "--effort must be low, medium, high or xhigh"
 case "$FAMILY" in
-  flash|hydrogen|neon|argon|sonnet|opus) ;;
-  *) die "--model must be flash, hydrogen, neon, argon, sonnet or opus" ;;
+  hydrogen|neon|carbon|sonnet|opus) ;;
+  flash|argon) die "'$FAMILY' is no longer offered by agy; use hydrogen, neon or carbon (see ORCHESTRATION.md)" ;;
+  *) die "--model must be hydrogen, neon, carbon, sonnet or opus" ;;
 esac
-[[ "$FAMILY" != argon || "$GEMINI_ALLOW_ARGON" == 1 ]] \
-  || die "Argon is disabled in this repository (GEMINI_ALLOW_ARGON=0)"
+[[ "$FAMILY" != carbon || "$GEMINI_ALLOW_CARBON" == 1 ]] \
+  || die "Carbon is disabled in this repository (GEMINI_ALLOW_CARBON=0)"
 
 family_prefix() {
   case "$1" in
-    flash) echo "$GEMINI_FLASH_PREFIX" ;;
     hydrogen) echo "$GEMINI_HYDROGEN_PREFIX" ;;
     neon) echo "$GEMINI_NEON_PREFIX" ;;
-    argon) echo "$GEMINI_ARGON_PREFIX" ;;
+    carbon) echo "$GEMINI_CARBON_PREFIX" ;;
     sonnet) echo "$GEMINI_SONNET_PREFIX" ;;
     opus) echo "$GEMINI_OPUS_PREFIX" ;;
   esac
@@ -119,12 +117,20 @@ echo $$ >"$LOCK/pid"
 trap 'rm -rf "$LOCK"' EXIT
 
 # Model ids reported by `agy models` (cached for a day), used to fail fast on typos.
-MODELS_CACHE="$GEMINI_RUNS_DIR/.models-cache"
-if [[ ! -s "$MODELS_CACHE" || -n $(find "$MODELS_CACHE" -mmin +1440 2>/dev/null) ]]; then
+# The cache is refreshed once per run when a model is missing from it (agy updates change the list).
+MODELS_CACHE="$GEMINI_RUNS_DIR/.models-cache" MODELS_REFRESHED=0
+refresh_models() {
+  MODELS_REFRESHED=1
   timeout 60 agy models 2>/dev/null | awk -F'\t' 'NF >= 2 { print $1 }' >"$MODELS_CACHE.tmp" || true
   if [[ -s "$MODELS_CACHE.tmp" ]]; then mv "$MODELS_CACHE.tmp" "$MODELS_CACHE"; else rm -f "$MODELS_CACHE.tmp"; fi
-fi
-model_available() { [[ ! -s "$MODELS_CACHE" ]] || grep -qxF "$1" "$MODELS_CACHE"; }
+}
+if [[ ! -s "$MODELS_CACHE" || -n $(find "$MODELS_CACHE" -mmin +1440 2>/dev/null) ]]; then refresh_models; fi
+model_available() {
+  [[ ! -s "$MODELS_CACHE" ]] || grep -qxF "$1" "$MODELS_CACHE" && return 0
+  [[ $MODELS_REFRESHED -eq 0 ]] || return 1
+  refresh_models
+  [[ ! -s "$MODELS_CACHE" ]] || grep -qxF "$1" "$MODELS_CACHE"
+}
 
 # Quota bookkeeping: <runs-dir>/.quota/<family> holds the epoch when the quota resets.
 QUOTA_DIR="$GEMINI_RUNS_DIR/.quota"
@@ -153,11 +159,16 @@ mark_exhausted() {
   mkdir -p "$QUOTA_DIR"
   printf '%s\n%s\n' "$until" "$(date -d "@$until" '+%Y-%m-%d %H:%M')" >"$QUOTA_DIR/$1"
 }
-# Families of the chain that may be used in this repository.
+# Families of the chain that may be used in this repository. A config.env written for an older
+# agy may still list flash (removed: skipped) or argon (removed: replaced by carbon, which took
+# its last-resort place).
 chain() {
-  local f
+  local f seen=" "
   for f in $GEMINI_FALLBACK_CHAIN; do
-    [[ "$f" == argon && "$GEMINI_ALLOW_ARGON" != 1 ]] && continue
+    [[ "$f" == argon ]] && f=carbon
+    [[ -n "$(family_prefix "$f")" && "$seen" != *" $f "* ]] || continue
+    seen+="$f "
+    [[ "$f" == carbon && "$GEMINI_ALLOW_CARBON" != 1 ]] && continue
     echo "$f"
   done
 }

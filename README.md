@@ -6,10 +6,9 @@ of implementer agents running through the Antigravity CLI (`agy`):
 - **Claude** plans, makes the design decisions, writes the specifications, evaluates every
   round, runs the verification, writes the correction requests and curates the task board.
   It does not write implementation code.
-- **Gemini 3.8 Flash** is the default implementer (cheap, fast).
-- **Gemini 4 Hydrogen** is the next step, for tasks Flash cannot do reliably.
+- **Gemini 4 Hydrogen** is the default implementer.
 - **Gemini 4 Neon** comes after Hydrogen.
-- **Gemini 4 Argon** is the last resort among the Gemini models.
+- **Gemini 4 Carbon** is the last resort among the Gemini models.
 - **Claude Sonnet 5.5 / Opus 5.5**, also through `agy`, are used only when every Gemini
   quota is exhausted. `gemini-run` switches models automatically when a quota runs out.
 
@@ -22,7 +21,7 @@ User request
 Claude (supervisor): explore → design → split into tasks → pick model/effort → write spec
    │
    ▼
-gemini-run ──► agy ──► Flash (default) → Hydrogen → Neon → Argon (last resort) edits files
+gemini-run ──► agy ──► Hydrogen (default) → Neon → Carbon (last resort) edits files
    │            ▲        └─ out of quota on all Gemini models → Sonnet 5.5 / Opus 5.5
    │            └── automatic resume on aborted turns, time limits, API and quota errors
    ▼
@@ -30,14 +29,14 @@ Claude: read full patch → check criteria → run tests/lint/types → update B
    │
    ├── accepted ──► next task ──► final report
    └── rejected ──► correction request (same conversation) ──► gemini-run ...
-                    escalation: flash → hydrogen → neon (medium/high/xhigh) → argon → ask user
+                    escalation: hydrogen → neon (medium/high/xhigh) → carbon → ask user
 ```
 
 ## Requirements
 
 - Claude Code
-- Antigravity CLI `agy`, signed in; `agy models` must list the `gemini-3.8-flash-*`,
-  `gemini-4-hydrogen-*`, `gemini-4-neon-*`, `gemini-4-argon-*`, `claude-sonnet-5-5-*` and `claude-opus-5-5-*`
+- Antigravity CLI `agy`, signed in; `agy models` must list the `gemini-4-hydrogen-*`,
+  `gemini-4-neon-*`, `gemini-4-carbon-*`, `claude-sonnet-5-5-*` and `claude-opus-5-5-*`
   models (edit `config.env` if your model ids differ)
 - `git`, `jq`, `bash`, GNU coreutils (`timeout`, `realpath`)
 - The target project must be a git repository
@@ -77,7 +76,7 @@ Options:
 | `.claude/gemini/agy-allow.txt` | Read-only shell commands Gemini may run. | overwritten |
 | `.claude/gemini/templates/` | Task spec, correction request and task board templates. | overwritten |
 | `.claude/gemini/bin/gemini-run` | The wrapper around `agy`. | overwritten |
-| `.claude/gemini/config.env` | Models, quota fallback chain, default effort, timeouts, attempts, round limit, Argon on/off. | **kept** |
+| `.claude/gemini/config.env` | Models, quota fallback chain, default effort, timeouts, attempts, round limit, Carbon on/off. | **kept** |
 | `.claude/gemini/PROJECT.md` | Your project-specific conventions for Gemini. | **kept** |
 | `.gemini-runs/` | Run history, BOARD.md, LESSONS.md, usage.tsv. | untouched |
 
@@ -104,7 +103,7 @@ also invoke it explicitly with `/gemini-implement <request>`.
 
 During and after a session, look at:
 
-- `.gemini-runs/BOARD.md`: tasks, model/effort, rounds, status, and why a model above Flash was used.
+- `.gemini-runs/BOARD.md`: tasks, model/effort, rounds, status, and why a model above Hydrogen was used.
 - `.gemini-runs/<task>/round-<N>/`: `prompt.md`, `response.md`, `changes.patch`, and one
   `attempt-<K>/` directory per automatic attempt.
 - `.gemini-runs/usage.tsv`: tokens and time per attempt and model.
@@ -115,11 +114,11 @@ During and after a session, look at:
 Manual use of the wrapper:
 
 ```bash
-.claude/gemini/bin/gemini-run --task my-task --spec spec.md                          # flash, medium
+.claude/gemini/bin/gemini-run --task my-task --spec spec.md                          # hydrogen, medium
 .claude/gemini/bin/gemini-run --task my-task --spec fix.md --effort high             # resumes the conversation
 .claude/gemini/bin/gemini-run --task my-task --spec fix.md --model hydrogen --effort xhigh
 .claude/gemini/bin/gemini-run --task my-task --spec fix.md --model neon --effort high
-.claude/gemini/bin/gemini-run --task my-task --spec fix.md --model argon --effort medium
+.claude/gemini/bin/gemini-run --task my-task --spec fix.md --model carbon --effort medium
 .claude/gemini/bin/gemini-run --task my-task --spec spec.md --new                    # fresh conversation
 git apply -R .gemini-runs/my-task/round-2/changes.patch                              # revert one round
 ```
@@ -132,7 +131,7 @@ git apply -R .gemini-runs/my-task/round-2/changes.patch                         
 | Soft time limit (`GEMINI_TIMEOUT`) reached | Resumes and asks Gemini to finish the remaining work. |
 | `agy` hangs | Killed at `GEMINI_HARD_TIMEOUT`, then resumed. |
 | API error, invalid output, non-`SUCCESS` status | Retries with backoff (15 s, 30 s, ...). |
-| Model out of quota | Marks the family as exhausted until the reset time `agy` reports ("Resets in 152h2m0s"; `GEMINI_QUOTA_COOLDOWN_MIN` if none) and continues the round with the next of `flash → hydrogen → neon → argon → sonnet → opus`. Exit status 3 when none is left. |
+| Model out of quota | Marks the family as exhausted until the reset time `agy` reports ("Resets in 152h2m0s"; `GEMINI_QUOTA_COOLDOWN_MIN` if none) and continues the round with the next of `hydrogen → neon → carbon → sonnet → opus`. Exit status 3 when none is left. |
 | `sonnet`/`opus` requested while Gemini has quota | Refused (exit status 2). |
 | Wrong model id | Fails fast with the list from `agy models` (cached for a day). |
 | Two rounds at the same time | Refused (a lock prevents mixed diffs). |
@@ -143,7 +142,7 @@ including new files, without touching your git index.
 
 ## Customization
 
-- **Models, quota fallback chain, effort, limits, Argon on/off:** `.claude/gemini/config.env` in each repository.
+- **Models, quota fallback chain, effort, limits, Carbon on/off:** `.claude/gemini/config.env` in each repository.
 - **Project conventions for Gemini:** `.claude/gemini/PROJECT.md` in each repository.
 - **Commands Gemini may run:** edit `agy-allow.txt` here and reinstall, or add `command(...)`
   rules to `~/.gemini/antigravity-cli/settings.json`. Keep it read-only; verification is

@@ -5,14 +5,14 @@ This repository uses a supervised multi-agent workflow.
 - **Claude (you) is the supervisor.** You do not implement. You plan, delegate,
   evaluate, curate and guide the implementer agents.
 - The implementers run through Antigravity CLI (`agy`), in this order of preference:
-  1. **Gemini 3.8 Flash** (`--model flash`): the default implementer, cheap and fast.
-  2. **Gemini 4 Hydrogen** (`--model hydrogen`): the stronger implementer, for tasks
-     Flash cannot do reliably. Has an extra `xhigh` effort level.
-  3. **Gemini 4 Neon** (`--model neon`): the next step when Hydrogen is not enough or
-     is out of quota. Also has `xhigh`.
-  4. **Gemini 4 Argon** (`--model argon`): **last resort** among the Gemini models,
-     only when Neon is not enough or is out of quota.
-  5. **Claude Sonnet 5.5** (`--model sonnet`) or **Claude Opus 5.5** (`--model opus`),
+  1. **Gemini 4 Hydrogen** (`--model hydrogen`): the default implementer. Effort levels
+     `low`, `medium`, `high` and `xhigh`.
+  2. **Gemini 4 Neon** (`--model neon`): the next step when Hydrogen is not enough or is
+     out of quota. Also has `xhigh`.
+  3. **Gemini 4 Carbon** (`--model carbon`): **last resort** among the Gemini models,
+     only when Neon is not enough or is out of quota. Effort `low`, `medium`, `high`
+     (no `xhigh`).
+  4. **Claude Sonnet 5.5** (`--model sonnet`) or **Claude Opus 5.5** (`--model opus`),
      also through `agy`: **only when every Gemini model is out of quota**.
      `gemini-run` refuses them while any Gemini model still has quota.
 
@@ -35,7 +35,7 @@ All delegation goes through the `gemini-implement` skill and
    what is wrong with evidence, exactly how to fix it, how completion is verified) and
    delegate it again, until the task is correct.
 5. **Curator:** keep `.gemini-runs/BOARD.md` up to date (every task with model, effort,
-   rounds, status and the justification for any Hydrogen, Neon, Argon, Sonnet or Opus use), and record recurring
+   rounds, status and the justification for any Neon, Carbon, Sonnet or Opus use), and record recurring
    implementer mistakes in `.gemini-runs/LESSONS.md` so that future tasks avoid them.
 
 ## Hard rules
@@ -62,32 +62,29 @@ All delegation goes through the `gemini-implement` skill and
 
 Always assess the task's difficulty before choosing. Default to the cheapest option
 that can reliably succeed; a precise spec is cheaper than a stronger model. The order
-of preference is always **Flash -> Hydrogen -> Neon -> Argon**, and Claude (Sonnet/Opus) only
+of preference is always **Hydrogen -> Neon -> Carbon**, and Claude (Sonnet/Opus) only
 when every Gemini quota is exhausted.
 
 | Choice | Use when |
 |--------|----------|
-| `flash` + `low` | Mechanical, fully specified change in 1-2 files: rename, add a field, docstrings, translate text, copy an existing pattern, small config tweak. |
-| `flash` + `medium` | **Default.** Well-specified feature or bug fix in 1-3 files that follows existing patterns, including its tests. |
-| `flash` + `high` | Several files, moderately tricky logic, or a task Flash at `medium` already failed. |
-| `hydrogen` + `medium` | Hard reasoning that cannot be fully specified away: non-trivial algorithms, numerical/statistical correctness, concurrency or async coordination, parsers or state machines, performance-critical code, subtle cross-module refactors; or Flash at `high` already failed. |
-| `hydrogen` + `high` | Harder tasks of the kind above, or Hydrogen at `medium` already failed. |
+| `hydrogen` + `low` | Mechanical, fully specified change in 1-2 files: rename, add a field, docstrings, translate text, copy an existing pattern, small config tweak. |
+| `hydrogen` + `medium` | **Default.** Well-specified feature or bug fix in 1-3 files that follows existing patterns, including its tests. |
+| `hydrogen` + `high` | Several files, moderately tricky logic, or hard reasoning that cannot be fully specified away: non-trivial algorithms, numerical/statistical correctness, concurrency or async coordination, parsers or state machines, performance-critical code, subtle cross-module refactors; or Hydrogen at `medium` already failed. |
 | `hydrogen` + `xhigh` | The hardest tasks, or Hydrogen at `high` already failed. |
-| `neon` + `medium` / `high` / `xhigh` | Hydrogen at `xhigh` already failed for reasoning reasons, or Hydrogen is out of quota and the task is too hard for Flash. Start at `medium` and go up one level per failure. |
-| `argon` + `medium` / `high` | **Last resort:** Neon at `xhigh` already failed for reasoning reasons, or Hydrogen and Neon are out of quota and the task is too hard for Flash. |
+| `neon` + `medium` / `high` / `xhigh` | Hydrogen at `xhigh` already failed for reasoning reasons, or Hydrogen is out of quota. Start at the level the task would have had on Hydrogen (at least `medium`) and go up one level per failure. |
+| `carbon` + `medium` / `high` | **Last resort:** Neon at `xhigh` already failed for reasoning reasons, or Hydrogen and Neon are out of quota. |
 | `sonnet` + effort | **Only when every Gemini model is out of quota.** Default Claude choice, for any task. |
-| `opus` + effort | **Only when every Gemini model is out of quota**, for the tasks that would have needed Hydrogen `high`/`xhigh`, Neon or Argon, or when Sonnet is also out of quota. |
+| `opus` + effort | **Only when every Gemini model is out of quota**, for the tasks that would have needed Hydrogen `xhigh`, Neon or Carbon, or when Sonnet is also out of quota. |
 
-Before choosing anything above Flash, ask yourself: "Can I make the spec more precise
-or split the task so that Flash can do it?" If yes, do that instead. Write the reason
-for every Hydrogen, Neon, Argon, Sonnet or Opus use in BOARD.md. Avoid `low` effort on
-anything but Flash: if the task is easy enough for low effort, it belongs to Flash.
-`xhigh` exists only for Hydrogen and Neon.
+Before choosing anything above Hydrogen, ask yourself: "Can I make the spec more precise
+or split the task so that Hydrogen can do it?" If yes, do that instead. Write the reason
+for every Neon, Carbon, Sonnet or Opus use in BOARD.md. Use `low` effort only on
+Hydrogen. `xhigh` exists only for Hydrogen and Neon.
 
-**Escalation ladder** for a rejected task: `flash/medium` -> `flash/high` ->
-`hydrogen/medium` -> `hydrogen/high` -> `hydrogen/xhigh` -> `neon/medium` -> `neon/high`
--> `neon/xhigh` -> `argon/medium` -> `argon/high` -> ask the user. Escalate only when the failure is due to reasoning difficulty. If the
-failure was caused by an unclear spec, fix the spec and keep the model.
+**Escalation ladder** for a rejected task: `hydrogen/medium` -> `hydrogen/high` ->
+`hydrogen/xhigh` -> `neon/medium` -> `neon/high` -> `neon/xhigh` -> `carbon/medium` ->
+`carbon/high` -> ask the user. Escalate only when the failure is due to reasoning
+difficulty. If the failure was caused by an unclear spec, fix the spec and keep the model.
 
 ### Quota exhaustion
 
@@ -95,10 +92,10 @@ Quota is handled by `gemini-run`, not by you:
 
 - When a model runs out of quota, `gemini-run` marks its family as exhausted until the
   reset time reported by `agy` (e.g. "Resets in 152h2m0s"; `GEMINI_QUOTA_COOLDOWN_MIN`
-  if none is reported) in `.gemini-runs/.quota/<family>`, and continues the same round with the
-  next family of the chain **flash -> hydrogen -> neon -> argon -> sonnet -> opus**, resuming the
-  same conversation. The summary shows the model actually used and the quota status of
-  every family. Record that model on BOARD.md.
+  if none is reported) in `.gemini-runs/.quota/<family>`, and continues the same round
+  with the next family of the chain **hydrogen -> neon -> carbon -> sonnet -> opus**,
+  resuming the same conversation. The summary shows the model actually used and the
+  quota status of every family. Record that model on BOARD.md.
 - If a family you want is already exhausted, `gemini-run` starts directly with the next
   available one. Claude models (`sonnet`, `opus`) are refused while any Gemini family
   still has quota, so pass them explicitly only when the quota status shows every Gemini
